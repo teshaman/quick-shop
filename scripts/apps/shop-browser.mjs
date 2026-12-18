@@ -240,14 +240,24 @@ export class ShopBrowser extends HandlebarsApplicationMixin(ApplicationV2) {
     });
     const roll = Array.isArray(rolls) ? rolls[0] : rolls;
     if ( !roll ) return;
-    const d20 = roll.dice?.find(d => d.faces === 20);
-    const natural = d20?.total ?? d20?.results?.find(r => r.active)?.result;
-    const isCritical = roll.isCriticalSuccess ?? (natural === 20);
-    const isFumble = roll.isCriticalFailure ?? (natural === 1);
 
-    const result = await requestGM("haggle", {
-      shopId: this.actor.id, buyerId: buyer.id, skill, total: roll.total, isCritical: !!isCritical, isFumble: !!isFumble
-    });
+    // The GM client reads the result from the roll's chat message, so players send the message, not the numbers.
+    const since = Date.now() - 120000;
+    const message = game.messages.contents.findLast(m => ((m.author ?? m.user)?.id === game.user.id)
+      && (m.speaker?.actor === buyer.id) && (m.timestamp >= since) && m.rolls?.some(r => r.total === roll.total));
+    const data = { shopId: this.actor.id, buyerId: buyer.id, skill };
+    if ( message ) data.messageId = message.id;
+    else if ( game.user.isGM ) {
+      // A GM whose roll made no chat message (rolled to nobody) is taken at their word.
+      const d20 = roll.dice?.find(d => d.faces === 20);
+      const natural = d20?.total ?? d20?.results?.find(r => r.active)?.result;
+      Object.assign(data, { total: roll.total, isCritical: natural === 20, isFumble: natural === 1 });
+    } else {
+      ui.notifications.warn(game.i18n.localize("QUICKSHOP.Error.HaggleRoll"));
+      return;
+    }
+
+    const result = await requestGM("haggle", data);
     if ( !result?.ok ) ui.notifications.warn(result?.error ?? game.i18n.localize("QUICKSHOP.Error.Unknown"));
     this.render();
   }

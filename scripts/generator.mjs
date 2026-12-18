@@ -67,7 +67,9 @@ export async function generateStock(options) {
   const packIds = options.packs?.length ? options.packs : itemPacks().map(p => p.collection);
   const index = await buildIndex(packIds);
   const minCp = gpToCp(options.minPrice ?? 0);
-  const maxCp = gpToCp(options.maxPrice ?? Infinity);
+  // A blank or 0 maximum means "no upper limit", not "free items only".
+  const maxGp = Number(options.maxPrice);
+  const maxCp = (Number.isFinite(maxGp) && (maxGp > 0)) ? gpToCp(maxGp) : Infinity;
   const rarities = new Set(options.rarities ?? []);
   const useRarity = (options.category !== "magic") && rarities.size;
 

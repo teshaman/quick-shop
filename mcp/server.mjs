@@ -8,18 +8,59 @@
  * Environment:
  *   QUICK_SHOP_PORT   port to listen on (default 30310; must match the module setting)
  *   QUICK_SHOP_TOKEN  optional shared secret (must match the module setting)
+ *   QUICK_SHOP_ORIGINS  extra page origins that may connect, comma separated
+ *                       (e.g. "https://my-game.example.com,http://my-host:30000"); "*" allows any
+ *   QUICK_SHOP_CONFIG   path of a JSON file { "origins": [...] } with more of them
+ *                       (default: .quick-shop-mcp.json in your home folder)
+ *
+ * Only browser pages served from this machine (localhost), from *.forge-vtt.com, or from an origin listed
+ * above may connect, so no other website open in the browser can reach the bridge.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { WebSocketServer } from "ws";
 import { randomUUID } from "node:crypto";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { z } from "zod";
 
 const PORT = Number(process.env.QUICK_SHOP_PORT) || 30310;
 const TOKEN = process.env.QUICK_SHOP_TOKEN || "";
 const REQUEST_TIMEOUT_MS = Number(process.env.QUICK_SHOP_TIMEOUT_MS) || 60000;
 
+const LISTEN_RETRY_MS = 3000;
+
 const log = (...args) => console.error("[quick-shop-mcp]", ...args);
+
+/* -------------------------------------------- */
+/*  Which pages may connect                     */
+/* -------------------------------------------- */
+
+const normOrigin = o => String(o ?? "").trim().toLowerCase().replace(/\/+$/, "");
+const CONFIG_PATH = process.env.QUICK_SHOP_CONFIG || path.join(os.homedir(), ".quick-shop-mcp.json");
+const extraOrigins = new Set();
+for ( const o of String(process.env.QUICK_SHOP_ORIGINS ?? "").split(",") ) if ( o.trim() ) extraOrigins.add(normOrigin(o));
+try {
+  const file = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  for ( const o of Array.isArray(file?.origins) ? file.origins : [] ) if ( String(o).trim() ) extraOrigins.add(normOrigin(o));
+} catch ( err ) {
+  if ( err.code !== "ENOENT" ) log(`could not read ${CONFIG_PATH}: ${err.message}`);
+}
+const ANY_ORIGIN = extraOrigins.has("*");
+if ( ANY_ORIGIN ) log('WARNING: origins include "*": pages from ANY website may connect.');
+const refusedOrigins = new Set();   // origins turned away, reported once each
+
+function originAllowed(origin) {
+  if ( ANY_ORIGIN ) return true;
+  if ( !origin ) return false;
+  if ( extraOrigins.has(origin) ) return true;
+  let url;
+  try { url = new URL(origin); } catch { return false; }
+  if ( ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ) return true;
+  return (url.protocol === "https:") && url.hostname.endsWith(".forge-vtt.com");
+}
 
 /* -------------------------------------------- */
 /*  Foundry bridge                              */
@@ -29,12 +70,49 @@ class FoundryBridge {
   socket = null;
   info = null;
   pending = new Map();
+  portBusy = false;   // another server owns the port right now (we keep retrying)
 
   constructor(port) {
-    this.wss = new WebSocketServer({ port, host: "127.0.0.1" });
+    this.http = http.createServer((req, res) => {
+      res.writeHead(426, { "Content-Type": "text/plain" });
+      res.end("Quick Shop: WebSocket endpoint. Connect with the Foundry module.");
+    });
+    this.wss = new WebSocketServer({
+      server: this.http,
+      verifyClient: (info, done) => {
+        const origin = normOrigin(info.origin);
+        if ( originAllowed(origin) ) return done(true);
+        if ( !refusedOrigins.has(origin) && (refusedOrigins.size < 20) ) {
+          refusedOrigins.add(origin);
+          log(`refused a connection from origin ${origin.slice(0, 120) || "(none)"}. If that is the Foundry address, add it to "origins" in ${CONFIG_PATH} (or QUICK_SHOP_ORIGINS) and restart this server.`);
+        }
+        done(false, 403, "Forbidden");
+      }
+    });
     this.wss.on("connection", ws => this.#onConnection(ws));
-    this.wss.on("error", err => log("websocket server error:", err.message));
-    this.wss.on("listening", () => log(`listening for Foundry on ws://localhost:${port}`));
+    this.wss.on("error", () => { /* reported by the http server handler below */ });
+    this.http.on("error", err => {
+      if ( err.code === "EADDRINUSE" ) {
+        // Another Quick Shop server (a previous session still closing, or a second assistant) holds the port.
+        // Keep trying: once it lets go, this server binds and the Foundry module reconnects on its own.
+        if ( !this.portBusy ) log(`port ${port} is already in use by another Quick Shop MCP server. Retrying every ${LISTEN_RETRY_MS / 1000}s.`);
+        this.portBusy = true;
+        setTimeout(() => this.http.listen(port, "127.0.0.1"), LISTEN_RETRY_MS).unref();
+        return;
+      }
+      log("websocket server error:", err.message);
+    });
+    this.http.on("listening", () => {
+      if ( this.portBusy ) log(`port ${port} is free again`);
+      this.portBusy = false;
+      log(`listening for Foundry on ws://localhost:${port}`);
+    });
+    this.http.listen(port, "127.0.0.1");
+  }
+
+  close() {
+    this.wss.close();
+    this.http.close();
   }
 
   get connected() {
@@ -87,12 +165,22 @@ class FoundryBridge {
   }
 
   call(action, params = {}) {
+    if ( !this.connected && this.portBusy ) {
+      throw new Error(
+        `Port ${PORT} is already in use by another Quick Shop MCP server (a second assistant, or a previous session still closing), `
+        + "so Foundry is connected to that one. Close the other server; this one retries the port every few seconds."
+      );
+    }
     if ( !this.connected ) {
+      const refused = refusedOrigins.size
+        ? ` A page at ${[...refusedOrigins].map(o => o || "(no origin)").join(", ")} tried to connect and was refused: if that is the Foundry address, `
+          + `add it to "origins" in ${CONFIG_PATH} (JSON: {"origins": ["https://..."]}) and restart the assistant.`
+        : "";
       throw new Error(
         "Foundry is not connected. In Foundry, log in as GM, open Configure Settings → Module Settings → Quick Shop, "
         + `enable "Claude Code bridge", and make sure the port is ${PORT}. The module reconnects on its own. `
         + "If Foundry is hosted (The Forge, a VPS), the GM must be logged in from a browser on this machine and that browser "
-        + "must allow the page to reach ws://localhost; see mcp/README.md → Hosted Foundry."
+        + "must allow the page to reach ws://localhost; see mcp/README.md → Hosted Foundry." + refused
       );
     }
     const id = randomUUID();
@@ -146,7 +234,7 @@ const generatorShape = {
   category: z.enum(["any", "weapon", "armor", "gear", "consumable", "tool", "magic"]).optional(),
   count: z.number().int().min(1).max(200).optional().describe("How many distinct items to add."),
   minPrice: z.number().min(0).optional().describe("Minimum base price in gp."),
-  maxPrice: z.number().min(0).optional().describe("Maximum base price in gp."),
+  maxPrice: z.number().min(0).optional().describe("Maximum base price in gp. 0 = no upper limit."),
   rarities: z.array(z.enum(["", "common", "uncommon", "rare", "veryRare", "legendary"])).optional()
     .describe('Allowed rarities; "" means mundane.'),
   minQty: z.number().int().min(1).optional(),
@@ -174,7 +262,7 @@ tool("create_shop",
     displayName: z.string().optional().describe("Name shown to players if different from the actor name."),
     img: z.string().optional().describe("Image path for the actor."),
     open: z.boolean().optional().describe("Open for business immediately (default false)."),
-    markup: z.number().optional().describe("Price markup percent; 100 = book price."),
+    markup: z.number().min(0).optional().describe("Price markup percent; 100 = book price, 0 = everything is free."),
     unlimited: z.boolean().optional().describe("Purchases do not reduce stock."),
     haggle: haggleShape
   }, "createShop");
@@ -194,7 +282,7 @@ tool("update_shop",
     changes: z.object({
       name: z.string().optional(),
       open: z.boolean().optional(),
-      markup: z.number().optional(),
+      markup: z.number().min(0).optional(),
       unlimited: z.boolean().optional(),
       haggle: haggleShape,
       generator: z.object(generatorShape).optional()
@@ -259,7 +347,7 @@ tool("buy_item",
   "buy");
 
 tool("record_haggle",
-  "Record a haggle check a character already rolled (e.g. via Familiar or in chat). Applies the shop's discount or surcharge rules and posts the result.",
+  "Record a haggle check a character already rolled (e.g. via Familiar or in chat). Applies the shop's discount or surcharge rules and posts the result. Recorded on the GM's authority: the total is not checked against a roll.",
   {
     shop: shopRef,
     buyer: buyerRef,
@@ -286,6 +374,6 @@ await server.connect(transport);
 log("ready on stdio");
 
 for ( const signal of ["SIGINT", "SIGTERM"] ) {
-  process.on(signal, () => { bridge.wss.close(); process.exit(0); });
+  process.on(signal, () => { bridge.close(); process.exit(0); });
 }
-process.stdin.on("close", () => { bridge.wss.close(); process.exit(0); });
+process.stdin.on("close", () => { bridge.close(); process.exit(0); });

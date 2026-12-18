@@ -10,6 +10,7 @@ import WebSocket from "ws";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 30399;
+const ORIGIN = "https://smoke-world.forge-vtt.com";   // what a browser on a Forge page would send
 
 const child = spawn(process.execPath, [path.join(here, "..", "server.mjs")], {
   env: { ...process.env, QUICK_SHOP_PORT: String(PORT), QUICK_SHOP_TOKEN: "secret" },
@@ -62,7 +63,16 @@ console.log("not-connected error OK");
 
 // 3. A client with a wrong token is rejected.
 await sleep(300);
-const bad = new WebSocket(`ws://localhost:${PORT}`);
+const foreign = new WebSocket(`ws://localhost:${PORT}`, { origin: "https://evil.example.com" });
+const foreignStatus = await new Promise(r => {
+  foreign.on("unexpected-response", (req, res) => r(res.statusCode));
+  foreign.on("open", () => r(101));
+  foreign.on("error", () => { /* the unexpected-response handler reports the status */ });
+});
+if ( foreignStatus !== 403 ) fail(`a page from another website should get 403, got ${foreignStatus}`);
+console.log("foreign origin refused OK");
+
+const bad = new WebSocket(`ws://localhost:${PORT}`, { origin: ORIGIN });
 await new Promise(r => bad.on("open", r));
 bad.send(JSON.stringify({ type: "hello", module: "quick-shop", token: "wrong", worldTitle: "Bad", user: "x" }));
 const badClose = await new Promise(r => bad.on("close", code => r(code)));
@@ -70,7 +80,7 @@ if ( badClose !== 4001 ) fail(`bad token should close with 4001, got ${badClose}
 console.log("bad token rejected OK");
 
 // 4. Fake Foundry client that answers requests.
-const ws = new WebSocket(`ws://localhost:${PORT}`);
+const ws = new WebSocket(`ws://localhost:${PORT}`, { origin: ORIGIN });
 await new Promise(r => ws.on("open", r));
 ws.send(JSON.stringify({ type: "hello", module: "quick-shop", token: "secret", worldTitle: "Smoke World", user: "Gamemaster", system: "dnd5e" }));
 ws.on("message", raw => {

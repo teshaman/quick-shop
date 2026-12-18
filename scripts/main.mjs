@@ -183,13 +183,17 @@ Hooks.on("renderChatMessageHTML", (message, html) => {
 });
 
 // Keep open windows in sync with document changes.
-Hooks.on("updateActor", actor => refresh(actor.id));
+Hooks.on("updateActor", (actor, changes) => refresh(actor, changes?.flags?.[MODULE_ID] !== undefined));
 for ( const hook of ["createItem", "updateItem", "deleteItem"] ) {
-  Hooks.on(hook, item => { if ( item.parent instanceof Actor ) refresh(item.parent.id); });
+  Hooks.on(hook, item => { if ( item.parent instanceof Actor ) refresh(item.parent); });
 }
 
-function refresh(actorId) {
-  ShopBrowser.refresh(actorId);
-  ShopConfig.refresh(actorId);
-  ShopManager.refresh();
+// The shop list only shows shops, so other actors (every HP change in a fight) do not redraw it.
+let managerTimer = null;
+function refresh(actor, shopFlagChanged = false) {
+  ShopBrowser.refresh(actor.id);
+  ShopConfig.refresh(actor.id);
+  if ( !shopFlagChanged && !isShop(actor) ) return;
+  clearTimeout(managerTimer);
+  managerTimer = setTimeout(() => ShopManager.refresh(), 100);
 }

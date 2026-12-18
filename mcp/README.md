@@ -32,6 +32,14 @@ Check with `claude mcp list` in a terminal and `bridge_status` from inside Claud
   as soon as one starts. Nothing in Foundry breaks when Claude Code is closed.
 - The server binds to 127.0.0.1 only. Set a token if other software on the machine should not be able to
   talk to Foundry through it.
+- Only pages served from this machine (`localhost`, `127.0.0.1`), from `https://*.forge-vtt.com`, or from an
+  origin you list may connect, so another website open in the same browser cannot take over the bridge. For a
+  Foundry served from any other address (a VPS, a custom domain), list its origin (scheme, host and port, no
+  path) in `QUICK_SHOP_ORIGINS` (comma separated) or in `.quick-shop-mcp.json` in your home folder
+  (`{ "origins": ["http://my-host:30000"] }`; another path via `QUICK_SHOP_CONFIG`), then restart Claude Code.
+  A refused page is named in the server log and in the "not connected" error of the tools.
+- If the port is still held by another Quick Shop server, this one retries every few seconds and says so in
+  the tool errors until it gets the port.
 
 ## Hosted Foundry (The Forge, a VPS)
 

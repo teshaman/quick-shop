@@ -1,6 +1,6 @@
 import { CATEGORIES, HAGGLE_SKILLS, MODULE_ID, PHYSICAL_TYPES, RARITIES, TEMPLATES } from "../constants.mjs";
 import { getShopConfig, removeShop, replaceShopKey, shopItems, shopName, updateShop } from "../shop-data.mjs";
-import { formatCp, itemBaseCp, unitPriceCp } from "../pricing.mjs";
+import { formatCp, itemBaseCp, markupPercent, unitPriceCp } from "../pricing.mjs";
 import { generateStock, itemPacks, searchIndex } from "../generator.mjs";
 
 const { ApplicationV2, HandlebarsApplicationMixin } = foundry.applications.api;
@@ -153,8 +153,12 @@ export class ShopConfig extends HandlebarsApplicationMixin(ApplicationV2) {
 
   async #runSearch() {
     const config = getShopConfig(this.actor);
-    this.searchResults = await searchIndex(config.generator.packs, this.searchQuery);
-    const list = this.element.querySelector(".search-results");
+    const query = this.searchQuery;
+    const results = await searchIndex(config.generator.packs, query);
+    if ( query !== this.searchQuery ) return;   // a newer search is already on its way
+    this.searchResults = results;
+    // The window may have been closed while the index loaded.
+    const list = this.rendered ? this.element?.querySelector(".search-results") : null;
     if ( !list ) return;
     list.innerHTML = this.searchResults.map(r => `
       <li>
@@ -183,7 +187,7 @@ export class ShopConfig extends HandlebarsApplicationMixin(ApplicationV2) {
       name: data.name ?? "",
       open: !!data.open,
       unlimited: !!data.unlimited,
-      markup: Math.max(0, Number(data.markup) || 100),
+      markup: markupPercent(data.markup),
       haggle: {
         enabled: !!data["haggle.enabled"],
         dc: Math.max(1, Number(data["haggle.dc"]) || 15),

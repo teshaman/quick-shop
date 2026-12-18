@@ -18,10 +18,17 @@ export function itemBaseCp(item) {
   return toCp(price.value ?? 0, price.denomination || CONFIG.DND5E.defaultCurrency || "gp");
 }
 
+/** A shop's markup in percent. 0 is a real value (everything free); only a missing or invalid one means book price. */
+export function markupPercent(value) {
+  if ( (value === null) || (value === undefined) || (value === "") ) return 100;
+  const n = Number(value);
+  return (Number.isFinite(n) && (n >= 0)) ? n : 100;
+}
+
 /** Unit sale price in copper after markup and any haggle modifier for this visit. */
 export function unitPriceCp(item, config, visit = null) {
   const base = itemBaseCp(item);
-  const markup = (Number(config.markup) || 100) / 100;
+  const markup = markupPercent(config.markup) / 100;
   const haggle = 1 - ((Number(visit?.modifier) || 0) / 100);
   return Math.max(0, Math.round(base * markup * haggle));
 }
